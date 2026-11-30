@@ -15,11 +15,13 @@ import {
   listRecords,
   getSettings,
   setDomain,
-  nowId,
 } from "./api.js";
 import "./App.css";
 import ajeerLogoImg from "./assets/ajeer-logo.png";
 import hrsdStarImg from "./assets/hrsd-star.png";
+
+const FIXED_PERMIT_ID =
+  "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzZXJ2aWNlIjoidGFxYXVsIiwiaWQiOiI4MTM0NjI3IiwiaWF0IjoxNzk1NDUyMjg1LCJzdGF0dXMiOiJ2YWxpZCIsInN0YXJ0X2F0IjoiMjAyNi0xMS0yMyIsImVuZF9hdCI6IjIwMjctMDItMjIifQ.gyRh6k7AvrXRZRq2tzfvATN1H5bUAKwZnThveZNL-NE";
 
 const QR_LOOK = {
   type: "canvas",
@@ -113,11 +115,11 @@ const DEFAULT_CERT = {
   contractNote: "Providing services according to purchase orders 104101",
   startDate: "2026-10-29",
   endDate: "2027-01-28",
-  workSites: "GGC4981,4981 المتنبي, حي النور، النور 82844، السعودية",
+  workSites: "GGSC4981,4981 المتنبي، حي النور، النور 82844، السعودية",
 };
 
 const EMPTY = {
-  permitId: "",
+  permitId: FIXED_PERMIT_ID,
   permitNo: DEFAULT_CERT.permitNo,
   title: DEFAULT_CERT.title,
   workerName: DEFAULT_CERT.workerName,
@@ -175,6 +177,7 @@ export default function App() {
   const [qrSize, setQrSize] = useState(108);
   const [dom, setDom] = useState("");
   const [layout, setLayout] = useState("auto"); // 'auto' | 'full' | 'compact'
+  const initialLoadedRef = useRef(false);
 
   const flash = (m) => {
     setNote(m);
@@ -191,34 +194,47 @@ export default function App() {
     }
   }, []);
 
-  const loadList = useCallback(async (term = "") => {
+  const loadList = useCallback(async (term = "", hydrateLatest = false) => {
     try {
       const r = await listRecords(term);
-      setItems(r.items || []);
+      const list = r.items || [];
+      setItems(list);
+
+      if (hydrateLatest && list.length > 0) {
+        const latest = [...list].sort((a, b) => {
+          const ta = new Date(a.updatedAt || a.createdAt || 0).getTime();
+          const tb = new Date(b.updatedAt || b.createdAt || 0).getTime();
+          return tb - ta;
+        })[0];
+
+        setRecord(latest);
+        setForm({
+          ...EMPTY,
+          ...latest,
+          permitId: FIXED_PERMIT_ID,
+        });
+      }
+      return list;
     } catch (e) {
       setErr("List: " + e.message);
+      return [];
     }
-  }, []);
-
-  const prefill = useCallback(async () => {
-    // Start with editable sample values. Do not automatically load a saved record.
-    setRecord(null);
-    setForm(EMPTY);
   }, []);
 
   useEffect(() => {
     loadSettings();
-    loadList();
-    prefill();
-  }, [loadSettings, loadList, prefill]);
+    if (!initialLoadedRef.current) {
+      initialLoadedRef.current = true;
+      loadList("", true);
+    }
+  }, [loadSettings, loadList]);
 
   useEffect(() => {
-    if (tab === "list") loadList(q);
+    if (tab === "list") loadList(q, false);
   }, [tab, q, loadList]);
 
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
-  // Keep fallback text & position whenever a field is empty
   const valOrDefault = (key) => {
     const raw = form[key];
     if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
@@ -233,28 +249,46 @@ export default function App() {
   );
   const compact = layout === "auto" ? !hasPermitExtra : layout === "compact";
 
+  const activePermitId = String(form.permitId || "").trim() || FIXED_PERMIT_ID;
+
   const qrTarget = useMemo(() => {
-    if (record?.qrTarget) return record.qrTarget;
     const base = settings.publicBaseUrl || API || window.location.origin;
-    return `${base}/v/${form.permitId || valOrDefault("permitNo")}`;
-  }, [record, settings.publicBaseUrl, form.permitId, form.permitNo]);
+    return `${base}/v/${encodeURIComponent(activePermitId)}`;
+  }, [settings.publicBaseUrl, activePermitId]);
 
   const save = async () => {
     setBusy(true);
     setErr("");
     try {
-      const payload = { ...form, permitId: form.permitId || undefined };
-      const res = record
-        ? await updateRecord(record.permitId, payload)
-        : await saveRecord(payload);
-      setRecord(res.permit);
-      setForm({ ...EMPTY, ...res.permit });
-      flash(
-        record
-          ? "MongoDB میں اپڈیٹ ہو گیا ✓"
-          : "MongoDB میں محفوظ ہو گیا ✓ — QR بن گیا",
-      );
-      loadList(q);
+      const targetId = String(form.permitId || "").trim() || FIXED_PERMIT_ID;
+      const payload = {
+        ...form,
+        permitId: targetId,
+      };
+
+      const existsAlready = items.some((it) => it.permitId === targetId);
+      let res;
+
+      if (existsAlready) {
+        try {
+          res = await updateRecord(targetId, payload);
+        } catch {
+          res = await saveRecord(payload);
+        }
+      } else {
+        res = await saveRecord(payload);
+      }
+
+      const savedPermit = res?.permit || payload;
+      setRecord(savedPermit);
+      setForm({
+        ...EMPTY,
+        ...savedPermit,
+        permitId: targetId,
+      });
+
+      await loadList(q, false);
+      flash("نیا ڈیٹا محفوظ ہو گیا ✓ — QR اسکین کرنے پر نیا ڈیٹا نظر آئے گا");
     } catch (e) {
       setErr(e.message);
     }
@@ -312,7 +346,11 @@ export default function App() {
     try {
       const r = await getRecord(id);
       setRecord(r.permit);
-      setForm({ ...EMPTY, ...r.permit });
+      setForm({
+        ...EMPTY,
+        ...r.permit,
+        permitId: r.permit?.permitId || FIXED_PERMIT_ID,
+      });
       setTab("new");
       flash("ریکارڈ لوڈ ہو گیا: " + id);
       if (autoDownload) {
@@ -335,7 +373,7 @@ export default function App() {
       const blob = await qrPngBlob(qrTarget, { size: 1024, dark: ink });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `qr-${record?.permitId || "permit"}.png`;
+      a.download = `qr-${activePermitId}.png`;
       a.click();
       URL.revokeObjectURL(a.href);
       flash("1024px PNG ڈاؤن لوڈ ✓");
@@ -360,7 +398,7 @@ export default function App() {
       const r = await setDomain(dom);
       setSettings({ publicBaseUrl: r.publicBaseUrl });
       flash(`ڈومین محفوظ ✓ — ${r.report?.updated ?? 0} QR دوبارہ بنے`);
-      loadList(q);
+      loadList(q, false);
     } catch (e) {
       setErr(e.message);
     }
@@ -380,7 +418,7 @@ export default function App() {
           </div>
         </div>
         <div className="pill">
-          {record ? "لوڈ شدہ · " + record.permitId : "نیا اندراج"}
+          {record ? "محفوظ شدہ · " + (record.permitNo || activePermitId) : "فعال"}
         </div>
       </header>
 
@@ -409,9 +447,9 @@ export default function App() {
           <section className="card no-print">
             <h2 className="urdu">فارم بھریں</h2>
             <p className="hint urdu-text">
-              فارم خود بخود MongoDB سے بھر جاتا ہے۔ نیچے{" "}
-              <b>PDF ڈاؤن لوڈ کریں</b> بٹن سے سرٹیفکیٹ نمونہ ڈیزائن میں ڈاؤن لوڈ
-              کریں۔
+              فارم میں تازہ ترین (Latest) ڈیٹا شو ہوتا ہے۔ تبدیلی کے بعد{" "}
+              <b>محفوظ کریں + QR</b> دبانے سے اسی ID پر نیا ڈیٹا اپڈیٹ/محفوظ
+              ہوگا۔
             </p>
 
             <div className="fields">
@@ -423,18 +461,13 @@ export default function App() {
                   <input
                     value={form.permitId}
                     dir="ltr"
-                    placeholder="abc12345"
-                    onChange={(e) =>
-                      set(
-                        "permitId",
-                        e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ""),
-                      )
-                    }
+                    placeholder={FIXED_PERMIT_ID}
+                    onChange={(e) => set("permitId", e.target.value.trim())}
                   />
                   <button
                     className="btn btn--ghost"
                     type="button"
-                    onClick={() => set("permitId", nowId())}
+                    onClick={() => set("permitId", FIXED_PERMIT_ID)}
                   >
                     خود
                   </button>
@@ -531,7 +564,7 @@ export default function App() {
 
             <div className="acts">
               <button className="btn" onClick={save} disabled={busy}>
-                {record ? "اپڈیٹ کریں" : "محفوظ کریں + QR"}
+                {busy ? "محفوظ ہو رہا ہے..." : "محفوظ کریں + QR"}
               </button>
               <button
                 className="btn btn--pdf"
@@ -543,20 +576,8 @@ export default function App() {
               </button>
               <button
                 className="btn btn--ghost"
-                type="button"
-                onClick={() => {
-                  setRecord(null);
-                  setForm(EMPTY);
-                  setTab("new");
-                  flash("نیا فارم تیار ہے — مثال کے ڈیٹا میں تبدیلی کریں");
-                }}
-              >
-                نیا Permit
-              </button>
-              <button
-                className="btn btn--ghost"
                 onClick={downloadQr}
-                disabled={!record}
+                disabled={!activePermitId}
               >
                 QR PNG
               </button>
@@ -579,16 +600,14 @@ export default function App() {
                 <button className="mini" type="button" onClick={copyUrl}>
                   URL کاپی
                 </button>
-                {record && (
-                  <a
-                    className="mini"
-                    href={qrTarget}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    اسکین پیج کھولیں
-                  </a>
-                )}
+                <a
+                  className="mini"
+                  href={qrTarget}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  اسکین پیج کھولیں
+                </a>
               </div>
             </div>
           </section>
@@ -636,7 +655,9 @@ export default function App() {
                 </div>
 
                 <div className="cert-top__cell cert-top__cell--c">
-                  <h1 className="cert-main-title">تصريح أجير – تعاقد أجير</h1>
+                  <h1 className="cert-main-title">
+                    {valOrDefault("title")}
+                  </h1>
                 </div>
 
                 <div className="cert-top__cell cert-top__cell--l">
@@ -660,113 +681,123 @@ export default function App() {
               </p>
 
               {/* Data Table */}
-             <table className="cert-tbl">
-  <colgroup>
-    <col />
-    <col />
-    <col />
-    <col />
-  </colgroup>
-  <tbody>
-    {/* 1. بيانات العامل */}
-    <tr>
-      <td className="cert-bar" colSpan={4}>
-        بيانات العامل
-      </td>
-    </tr>
-    <tr className="h-standard">
-      <td className="cert-lbl-cell">اسم العامل</td>
-      <td className="cert-val-cell ltr-right">
-        {valOrDefault("workerName")}
-      </td>
-      <td className="cert-lbl-cell">المهنة</td>
-      <td className="cert-val-cell">
-        {valOrDefault("profession")}
-      </td>
-    </tr>
-    <tr className="h-standard">
-      <td className="cert-lbl-cell">رقم الهوية / الإقامة</td>
-      <td className="cert-val-cell">
-        <span className="bidi-ltr">{valOrDefault("idNumber")}</span>
-      </td>
-      <td className="cert-lbl-cell">الجنسية</td>
-      <td className="cert-val-cell">
-        {valOrDefault("nationality")}
-      </td>
-    </tr>
+              <table className="cert-tbl">
+                <colgroup>
+                  <col />
+                  <col />
+                  <col />
+                  <col />
+                </colgroup>
+                <tbody>
+                  {/* 1. بيانات العامل */}
+                  <tr>
+                    <td className="cert-bar" colSpan={4}>
+                      بيانات العامل
+                    </td>
+                  </tr>
+                  <tr className="h-standard">
+                    <td className="cert-lbl-cell">اسم العامل</td>
+                    <td className="cert-val-cell ltr-right">
+                      {valOrDefault("workerName")}
+                    </td>
+                    <td className="cert-lbl-cell">المهنة</td>
+                    <td className="cert-val-cell">
+                      {valOrDefault("profession")}
+                    </td>
+                  </tr>
+                  <tr className="h-standard">
+                    <td className="cert-lbl-cell">رقم الهوية / الإقامة</td>
+                    <td className="cert-val-cell">
+                      <span className="bidi-ltr">
+                        {valOrDefault("idNumber")}
+                      </span>
+                    </td>
+                    <td className="cert-lbl-cell">الجنسية</td>
+                    <td className="cert-val-cell">
+                      {valOrDefault("nationality")}
+                    </td>
+                  </tr>
 
-    {/* 2. بيانات مقدم الخدمة */}
-    <tr>
-      <td className="cert-bar" colSpan={4}>
-        بيانات مقدم الخدمة
-      </td>
-    </tr>
-    <tr className="h-tall">
-      <td className="cert-lbl-cell">المنشأة المقدمة للخدمة</td>
-      <td className="cert-val-cell">
-        {valOrDefault("providerCompany")}
-      </td>
-      <td className="cert-lbl-cell cert-lbl-center">
-        رقم المنشأة في وزارة الموارد البشرية و التنمية الإجتماعية
-      </td>
-      <td className="cert-val-cell">
-        <span className="bidi-ltr">{valOrDefault("providerCr")}</span>
-      </td>
-    </tr>
+                  {/* 2. بيانات مقدم الخدمة */}
+                  <tr>
+                    <td className="cert-bar" colSpan={4}>
+                      بيانات مقدم الخدمة
+                    </td>
+                  </tr>
+                  <tr className="h-tall">
+                    <td className="cert-lbl-cell">المنشأة المقدمة للخدمة</td>
+                    <td className="cert-val-cell">
+                      {valOrDefault("providerCompany")}
+                    </td>
+                    <td className="cert-lbl-cell cert-lbl-center">
+                      رقم المنشأة في وزارة الموارد البشرية و التنمية الإجتماعية
+                    </td>
+                    <td className="cert-val-cell">
+                      <span className="bidi-ltr">
+                        {valOrDefault("providerCr")}
+                      </span>
+                    </td>
+                  </tr>
 
-    {/* 3. بيانات المستفيد من الخدمة */}
-    <tr>
-      <td className="cert-bar" colSpan={4}>
-        بيانات المستفيد من الخدمة
-      </td>
-    </tr>
-    <tr className="h-tall">
-      <td className="cert-lbl-cell">المنشأة المستفيدة من الخدمة</td>
-      <td className="cert-val-cell">
-        {valOrDefault("beneficiaryCompany")}
-      </td>
-      <td className="cert-lbl-cell cert-lbl-center">
-        رقم المنشأة في وزارة الموارد البشرية و التنمية الإجتماعية
-      </td>
-      <td className="cert-val-cell">
-        <span className="bidi-ltr">{valOrDefault("beneficiaryCr")}</span>
-      </td>
-    </tr>
+                  {/* 3. بيانات المستفيد من الخدمة */}
+                  <tr>
+                    <td className="cert-bar" colSpan={4}>
+                      بيانات المستفيد من الخدمة
+                    </td>
+                  </tr>
+                  <tr className="h-tall">
+                    <td className="cert-lbl-cell">المنشأة المستفيدة من الخدمة</td>
+                    <td className="cert-val-cell">
+                      {valOrDefault("beneficiaryCompany")}
+                    </td>
+                    <td className="cert-lbl-cell cert-lbl-center">
+                      رقم المنشأة في وزارة الموارد البشرية و التنمية الإجتماعية
+                    </td>
+                    <td className="cert-val-cell">
+                      <span className="bidi-ltr">
+                        {valOrDefault("beneficiaryCr")}
+                      </span>
+                    </td>
+                  </tr>
 
-    {/* 4. بيانات التصريح */}
-    <tr>
-      <td className="cert-bar" colSpan={4}>
-        بيانات التصريح
-      </td>
-    </tr>
-    {!compact && (
-      <tr className="h-standard">
-        <td className="cert-lbl-cell">نبذة عن التعاقد</td>
-        <td className="cert-val-cell ltr-right" colSpan={3}>
-          {valOrDefault("contractNote")}
-        </td>
-      </tr>
-    )}
-    <tr className="h-standard">
-      <td className="cert-lbl-cell">تاريخ بداية التصريح</td>
-      <td className="cert-val-cell">
-        <span className="bidi-ltr">{valOrDefault("startDate")}</span>
-      </td>
-      <td className="cert-lbl-cell">تاريخ نهاية التصريح</td>
-      <td className="cert-val-cell">
-        <span className="bidi-ltr">{valOrDefault("endDate")}</span>
-      </td>
-    </tr>
-    {!compact && (
-      <tr className="h-standard">
-        <td className="cert-lbl-cell">مواقع العمل</td>
-        <td className="cert-val-cell" colSpan={3}>
-          {valOrDefault("workSites")}
-        </td>
-      </tr>
-    )}
-  </tbody>
-</table>
+                  {/* 4. بيانات التصريح */}
+                  <tr>
+                    <td className="cert-bar" colSpan={4}>
+                      بيانات التصريح
+                    </td>
+                  </tr>
+                  {!compact && (
+                    <tr className="h-standard">
+                      <td className="cert-lbl-cell">نبذة عن التعاقد</td>
+                      <td className="cert-val-cell ltr-right" colSpan={3}>
+                        {valOrDefault("contractNote")}
+                      </td>
+                    </tr>
+                  )}
+                  <tr className="h-standard">
+                    <td className="cert-lbl-cell">تاريخ بداية التصريح</td>
+                    <td className="cert-val-cell">
+                      <span className="bidi-ltr">
+                        {valOrDefault("startDate")}
+                      </span>
+                    </td>
+                    <td className="cert-lbl-cell">تاريخ نهاية التصريح</td>
+                    <td className="cert-val-cell">
+                      <span className="bidi-ltr">
+                        {valOrDefault("endDate")}
+                      </span>
+                    </td>
+                  </tr>
+                  {!compact && (
+                    <tr className="h-standard">
+                      <td className="cert-lbl-cell">مواقع العمل</td>
+                      <td className="cert-val-cell" colSpan={3}>
+                        {valOrDefault("workSites")}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
 
               {/* 5. إقرارات */}
               <div className="cert-decl">
@@ -822,7 +853,7 @@ export default function App() {
             />
             <button
               className="btn btn--ghost"
-              onClick={() => loadList(q)}
+              onClick={() => loadList(q, false)}
               disabled={busy}
             >
               ریفریش
@@ -840,7 +871,7 @@ export default function App() {
                 <div className="rec" key={it.permitId}>
                   <img
                     className="rec__qr"
-                    src={`${API}/qr/${it.permitId}.png`}
+                    src={`${API}/qr/${encodeURIComponent(it.permitId)}.png`}
                     alt={"QR " + it.permitId}
                   />
                   <div className="rec__body">
@@ -857,7 +888,7 @@ export default function App() {
                     </div>
                     <div className="rec__url ltr">
                       {it.qr?.targetUrl ||
-                        `${settings.publicBaseUrl}/v/${it.permitId}`}
+                        `${settings.publicBaseUrl}/v/${encodeURIComponent(it.permitId)}`}
                     </div>
                   </div>
                   <div className="rec__acts">
@@ -875,7 +906,7 @@ export default function App() {
                     </button>
                     <a
                       className="mini"
-                      href={`${API}/qr/${it.permitId}.png`}
+                      href={`${API}/qr/${encodeURIComponent(it.permitId)}.png`}
                       target="_blank"
                       rel="noreferrer"
                     >
